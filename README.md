@@ -1,22 +1,24 @@
 # MMM-ImmichSlideShow
 
-This is a MagicMirror² module that displays a slideshow of images from an shared Immich server album or albums.
-
-## Screenshot
-
+A [MagicMirror²](https://magicmirror.builders/) module that displays a full-screen
+slideshow of photos from one or more [Immich](https://immich.app/) albums, with an
+overlaid digital clock and optional photo captions (date, location, camera).
 
 ## Features
 
-- Display images from multiple Immich albums
-- Multiple transition effects (fade, slide, zoom)
-- Display image metadata (filename, camera info, date)
-- Automatic shared link creation for albums
-- Configurable update intervals and image sizes
-- No external dependencies (uses only Node.js built-in modules)
+- Display photos from one or more Immich albums.
+- **Gapless crossfade** between images: two stacked image layers are pre-rendered and
+  swapped by fading opacity, so the screen is never blank between photos.
+- **Next image is preloaded** during the current display interval, so transitions are
+  instant regardless of image size or network latency.
+- Optional captions: date taken, location, camera make/model, filename, star rating.
+- Overlaid digital clock (date + HH:MM:SS).
+- Portrait photos are letterboxed; landscape photos fill the screen.
+- Compatible with **Immich v3+** (uses the metadata search API — see *How It Works*).
+- No external npm dependencies (uses only Node.js built-in modules).
 
 ## Installation
 
-1. Navigate to your MagicMirror's modules folder:
 ```bash
 cd ~/MagicMirror/modules
 git clone https://github.com/PJTewkesbury/MMM-ImmichSlideShow
@@ -26,80 +28,101 @@ npm install
 
 ## Configuration
 
-Add the module to your `config/config.js` file:
+Add the module to your `config/config.js`:
 
 ```javascript
 {
   module: "MMM-ImmichSlideShow",
-  position: "middle_center", // or any other position
+  position: "fullscreen_below", // recommended: full-screen background
   config: {
     immichUrl: "http://your-immich-server:2283",
     apiKey: "your-immich-api-key",
     albums: ["Family Photos", "Vacation 2024", "Nature"],
-    updateInterval: 10000, // 10 seconds between images
+    updateInterval: 30000,  // 30s between photos
+    transitionSpeed: 1000,  // crossfade duration in ms (use a small value, e.g. 10, for a near-instant cut)
     showImageInfo: true,
-    showFileName: true,
-    showCamera: true,
     showDate: true,
     showLocation: true,
-    imageWidth: "100%",
-    imageHeight: "auto",
-    maxWidth: "1200px",
-    maxHeight: "800px"
+    showCamera: false,
+    showFileName: false,
+    showImageRating: false
   }
 }
 ```
 
 ## Configuration Options
 
-Option|Possible values|Default|Description
-------|------|------|-----------
-`immichUrl`|`string`|`"http://your-immich-server:2283"`|The URL of your Immich server.
-`apiKey`|`string`|`"your-api-key-here"`|Your Immich API key.
-`albums`|`array`|`[]`|An array of album names to display.
-`updateInterval`|`number`|`5000`|Time between image changes in milliseconds.
-`showImageInfo`|`boolean`|`true`|Whether to show image information (filename, camera, date, location).
-`showFileName`|`boolean`|`false`|Whether to show the original file name.
-`showCamera`|`boolean`|`false`|Whether to show camera make and model from EXIF data.
-`showDate`|`boolean`|`true`|Whether to show the date the photo was taken from EXIF data.
-`showLocation`|`boolean`|`true`|Whether to show location information from EXIF data.
-`imageWidth`|`string`|`"100%"`|CSS width for the image.
-`imageHeight`|`string`|`"auto"`|CSS height for the image.
-`maxWidth`|`string`|`"1200px"`|Maximum width for the image container.
-`maxHeight`|`string`|`"800px"`|Maximum height for the image container.
-`refreshInterval`|`number`|`3600000`|Time between refreshing the album data from the Immich server in milliseconds (1 hour).
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `immichUrl` | `string` | `"http://your-immich-server:2283"` | URL of your Immich server. |
+| `apiKey` | `string` | `"your-api-key-here"` | Your Immich API key. |
+| `albums` | `array` | `[]` | Album names to display (case-sensitive, must match exactly). |
+| `updateInterval` | `number` | `3000` | Time each photo is shown, in milliseconds. |
+| `transitionSpeed` | `number` | `1000` | Crossfade duration in milliseconds. Set very low (e.g. `10`) for an effectively instant, still-gapless cut. |
+| `refreshInterval` | `number` | `3600000` | How often the album list/assets are re-fetched from Immich (default 1 hour). |
+| `showImageInfo` | `boolean` | `true` | Master switch for the caption overlay. |
+| `showDate` | `boolean` | `true` | Show the date the photo was taken (from EXIF). |
+| `showLocation` | `boolean` | `true` | Show location (city, state, country from EXIF). |
+| `showCamera` | `boolean` | `false` | Show camera make/model (from EXIF). |
+| `showFileName` | `boolean` | `false` | Show the original filename. |
+| `showImageRating` | `boolean` | `true` | Show the Immich star rating (⭐) if set. |
+
+> **Note:** The `transition`, `imageWidth`, `imageHeight`, `maxWidth`, and `maxHeight`
+> options from earlier versions are no longer used — photos are sized full-screen via
+> CSS (`object-fit`). The transition is always a crossfade; its duration is controlled
+> by `transitionSpeed`.
 
 ## Getting Your Immich API Key
 
-1. Log in to your Immich web interface
-2. Go to Account Settings (click your profile icon)
-3. Navigate to the "API Keys" section
-4. Click "New API Key"
-5. Give it a name (e.g., "MagicMirror") and create it with the following permissions - album.read, asset.read, sharedLink.read
-6. Copy the generated key and use it in your config
+1. Log in to the Immich web interface.
+2. Open **Account Settings** (profile icon) → **API Keys**.
+3. Click **New API Key**, name it (e.g. `MagicMirror`).
+4. Grant these permissions: **`album.read`**, **`asset.read`**, **`sharedLink.read`**.
+   Also grant **`sharedLink.create`** if you want the module to create album share
+   links automatically (see below). Copy the key into your config.
+
+### About shared links
+
+Browsers can't send an API-key header when loading `<img>` tags, so the module serves
+thumbnails using an Immich **album shared link** key (`?key=...`) instead. For each
+configured album the module looks for an existing shared link; if none exists it tries
+to create one (requires `sharedLink.create`). If your key lacks that permission, simply
+create a share link for each album once in the Immich UI (album → Share → Create link),
+and `sharedLink.read` is enough thereafter.
 
 ## How It Works
 
-1. The module fetches all albums from your Immich server
-2. It filters albums based on the names you specified in the config
-3. For each album, it retrieves or creates a shared link
-4. It fetches all assets (images) from those albums
-5. Images are displayed using the shared link key and asset ID
+1. Fetches all albums from Immich (`GET /api/albums`) and filters by your `albums` names.
+2. For each matched album, finds (or creates) an album shared link.
+3. Retrieves the album's photos via **`POST /api/search/metadata`** (`albumIds`,
+   paginated). *Immich v3 removed the inline `assets` array from `GET /api/albums/{id}`,
+   so the search API is used instead.*
+4. Enriches each photo with EXIF (`GET /api/assets/{id}`) for the date/location/camera
+   captions.
+5. In the browser, two stacked `<img>` layers crossfade: the next image is preloaded,
+   then revealed by toggling opacity — no DOM rebuild and no black frame between photos.
 
 ## Troubleshooting
 
-### Images not loading
-- Verify your `immichUrl` is correct and accessible from your MagicMirror
-- Check that your API key is valid
-- Ensure the album names in your config exactly match your Immich album names
-- Check the MagicMirror logs for errors: `pm2 logs MagicMirror`
+### Module shows "No images found in albums"
+- Confirm the album exists and contains photos, and that the name matches **exactly**
+  (case-sensitive).
+- Confirm the API key can read the album: `curl -H "x-api-key: KEY" IMMICH_URL/api/albums`.
+- On **Immich v3+**, verify assets come back from the search API:
+  `curl -X POST -H "x-api-key: KEY" -H "Content-Type: application/json" \
+   -d '{"albumIds":["ALBUM_ID"]}' IMMICH_URL/api/search/metadata`.
 
-### Module shows "No images found"
-- Verify your albums exist and contain images
-- Check album names for exact spelling (case-sensitive)
-- Ensure your API key has permission to access the albums
+### Photos don't display but captions/errors don't appear
+- The image `<img>` uses a shared-link key. Ensure a share link exists for the album
+  (or that the key has `sharedLink.create`). Test a thumbnail URL directly:
+  `IMMICH_URL/api/assets/ASSET_ID/thumbnail?key=SHARED_KEY&size=preview`.
+
+### Verifying / logs
+- Verify `immichUrl` is reachable from the machine running MagicMirror.
+- Check MagicMirror's logs (browser dev console for client-side errors, or your process
+  manager's logs — e.g. `journalctl --user -u magicmirror` or `pm2 logs MagicMirror`,
+  depending on how MagicMirror is supervised).
 
 ### Module not appearing
-- Verify the module is in the correct directory: `~/MagicMirror/modules/MMM-ImmichSlideShow/`
-- Check that all three files are present
-- Restart MagicMirror: `pm2 restart MagicMirror`
+- Confirm it lives in `~/MagicMirror/modules/MMM-ImmichSlideShow/` and all files are present.
+- Restart MagicMirror.

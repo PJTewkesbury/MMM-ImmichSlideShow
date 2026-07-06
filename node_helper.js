@@ -43,17 +43,13 @@ module.exports = NodeHelper.create({
           }
 
           if (sharedLink && sharedLink.key) {
-            // Get album details with assets
-            const albumDetails = await this.makeRequest(
-              config.immichUrl,
-              `/api/albums/${album.id}`,
-              "GET",
-              config.apiKey
-            );
+            // Get album assets. Immich v3 removed the inline assets array from
+            // GET /api/albums/{id}, so fetch them via the metadata search endpoint.
+            const albumAssets = await this.getAlbumAssets(config, album.id);
 
             // Build image URLs using shared link
-            if (albumDetails.assets && albumDetails.assets.length > 0) {
-              albumDetails.assets.forEach(asset => {
+            if (albumAssets && albumAssets.length > 0) {
+              albumAssets.forEach(asset => {
                 const imageUrl = `${config.immichUrl}/api/assets/${asset.id}/thumbnail?key=${sharedLink.key}&size=preview`;
                 
                 // Build location string from exif data
@@ -84,7 +80,7 @@ module.exports = NodeHelper.create({
                 albumId: album.id,
                 albumName: album.albumName,
                 sharedKey: sharedLink.key,
-                assetCount: albumDetails.assets.length
+                assetCount: albumAssets.length
               });
             }
           }
@@ -107,6 +103,63 @@ module.exports = NodeHelper.create({
         error: error.message
       });
     }
+  },
+
+  getAlbumAssets: async function(config, albumId) {
+    // Immich v3 no longer returns assets from GET /api/albums/{id}.
+    // Retrieve them via POST /api/search/metadata (paginated).
+    const assets = [];
+    let page = 1;
+    while (page) {
+      const result = await this.makeRequest(
+        config.immichUrl,
+        "/api/search/metadata",
+        "POST",
+        config.apiKey,
+        { albumIds: [albumId], page: page, size: 250 }
+      );
+      const bucket = (result && result.assets) || {};
+      const items = bucket.items || [];
+      assets.push(...items);
+      page = bucket.nextPage ? parseInt(bucket.nextPage, 10) : 0;
+    }
+
+    // The metadata search does not include exifInfo, which the module uses for
+    // date/location/camera captions. Enrich each asset with a bounded number of
+    // concurrent per-asset detail requests.
+    const concurrency = 8;
+    for (let i = 0; i < assets.length; i += concurrency) {
+      const chunk = assets.slice(i, i + concurrency);
+      await Promise.all(chunk.map(async (asset) => {
+        try {
+          const detail = await this.makeRequest(
+            config.immichUrl,
+            `/api/assets/${asset.id}`,
+            "GET",
+            config.apiKey
+          );
+          const ex = detail.exifInfo || {};
+          // Keep only the fields the frontend uses, to shrink the
+          // socket payload and per-image memory footprint.
+          asset.exifInfo = {
+            dateTimeOriginal: ex.dateTimeOriginal,
+            make: ex.make,
+            model: ex.model,
+            rating: ex.rating,
+            orientation: ex.orientation,
+            exifImageWidth: ex.exifImageWidth,
+            exifImageHeight: ex.exifImageHeight,
+            city: ex.city,
+            state: ex.state,
+            country: ex.country,
+          };
+        } catch (e) {
+          asset.exifInfo = asset.exifInfo || {};
+        }
+      }));
+    }
+
+    return assets;
   },
 
   getSharedLink: async function(config, albumId) {

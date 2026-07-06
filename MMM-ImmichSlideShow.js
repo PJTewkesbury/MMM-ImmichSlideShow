@@ -4,14 +4,14 @@ Module.register("MMM-ImmichSlideShow", {
     apiKey: "your-api-key-here",
     albums: [], // Array of album names to display
     updateInterval: 3000, // Time between image changes (ms)
-    transitionSpeed: 1000, // Transition duration (ms)
+    transitionSpeed: 1000, // Crossfade duration (ms)
     transition: "fade", // fade, slideLeft, slideRight, slideUp, slideDown, zoom
     showImageInfo: true,
     showFileName: false,
     showCamera: false,
     showDate: true,
     showLocation: true,
-    showImageRating: true, // New option
+    showImageRating: true,
     imageWidth: "100%",
     imageHeight: "auto",
     maxWidth: "1200px",
@@ -19,7 +19,7 @@ Module.register("MMM-ImmichSlideShow", {
     refreshInterval: 60 * 60 * 1000, // 1 hour
   },
 
-   updateClockDom: function () {
+  updateClockDom: function () {
     // Scope search to this module's container
     const digitalWrapper = document.querySelector("#" + this.identifier + " .immich-digital");
     if (digitalWrapper) {
@@ -44,8 +44,10 @@ Module.register("MMM-ImmichSlideShow", {
     this.albumData = [];
     this.allImages = [];
     this.currentImageIndex = 0;
+    this.activeLayer = 1;
     this.loaded = false;
     this.error = null;
+    this.swapInProgress = false;
 
     this.fetchAlbumData();
     this.scheduleUpdate();
@@ -66,7 +68,7 @@ Module.register("MMM-ImmichSlideShow", {
     // Calculate how many ms should pass until next update depending on if seconds is displayed or not
     const delayCalculator = (reducedSeconds) => {
       const EXTRA_DELAY = 50; // Deliberate imperceptible delay to prevent off-by-one timekeeping errors
-      return 1000 - moment().milliseconds() + EXTRA_DELAY;      
+      return 1000 - moment().milliseconds() + EXTRA_DELAY;
     };
 
     // A recursive timeout function instead of interval to avoid drifting
@@ -119,112 +121,127 @@ Module.register("MMM-ImmichSlideShow", {
       return wrapper;
     }
 
-    const currentImage = this.allImages[this.currentImageIndex];
+    // Clamp index in case the image list shrank on refresh
+    if (this.currentImageIndex >= this.allImages.length) {
+      this.currentImageIndex = 0;
+    }
 
     const container = document.createElement("div");
     container.className = "image-container";
 
-    // Determine if image is portrait based on exif data
-    const isPortrait = this.isPortraitImage(currentImage);
-    if (isPortrait) {
-      container.classList.add("portrait");
-    } else {
-      container.classList.add("landscape");
-    }
+    // Two persistent stacked <img> layers for crossfading. We only ever mutate
+    // these two elements; the DOM is never rebuilt for an image change.
+    const layer1 = this.buildLayer(1, this.allImages[this.currentImageIndex]);
+    layer1.classList.add("active");
+    const layer2 = this.buildLayer(2, null);
+    this.activeLayer = 1;
 
-    const img = document.createElement("img");
-    img.src = currentImage.url;
-    img.className = "slideshow-image";
-    img.alt = currentImage.originalFileName || "Immich Image";
+    container.appendChild(layer1);
+    container.appendChild(layer2);
 
-    container.appendChild(img);
-
-    if (this.config.showImageInfo) {
-      const info = document.createElement("div");
-      info.className = "image-info";
-
-      const parts = [];
-
-      // Add filename if enabled
-      if (this.config.showFileName && currentImage.originalFileName) {
-        parts.push(currentImage.originalFileName);
-      }
-
-      // Add camera make and model if enabled
-      if (this.config.showCamera && currentImage.exifInfo && (currentImage.exifInfo.make || currentImage.exifInfo.model)) {
-        const camera = `${currentImage.exifInfo.make || ''} ${currentImage.exifInfo.model || ''}`.trim();
-        if (camera) {
-          parts.push(camera);
-        }
-      }
-
-      // Add date if enabled
-      if (this.config.showDate && currentImage.exifInfo && currentImage.exifInfo.dateTimeOriginal) {
-        const date = new Date(currentImage.exifInfo.dateTimeOriginal);
-        const day = date.getDate();
-        const month = date.toLocaleString('default', { month: 'short' });
-        const year = date.getFullYear();
-        parts.push(`${day} ${month} ${year}`);
-      }
-
-      // Add location if enabled
-      if (this.config.showLocation && currentImage.location) {
-        parts.push(currentImage.location);
-      }
-
-      // Add image rating if enabled
-      if (this.config.showImageRating && currentImage.exifInfo.rating && currentImage.exifInfo.rating > 0) {
-        parts.push("⭐".repeat(currentImage.exifInfo.rating));
-      }
-
-      if (parts.length > 0) {
-        info.innerHTML = parts.join(" • ");
-        container.appendChild(info);
-      }
-    }
+    // Single info overlay, reused across swaps
+    const info = document.createElement("div");
+    info.id = this.identifier + "-info";
+    info.className = "image-info";
+    container.appendChild(info);
+    this.renderInfo(info, this.allImages[this.currentImageIndex]);
 
     wrapper.appendChild(container);
 
+    // Digital clock overlay
+    wrapper.appendChild(this.buildClock());
+
+    // Warm the cache for the next image so the first transition is instant
+    this.preload((this.currentImageIndex + 1) % this.allImages.length);
+
+    return wrapper;
+  },
+
+  buildLayer: function (id, image) {
+    const img = document.createElement("img");
+    img.id = "immich-layer-" + id;
+    img.className = "immich-image-layer";
+    // Set the crossfade duration from config (0/near-0 = hard cut, still gapless)
+    img.style.transitionDuration = this.config.transitionSpeed + "ms";
+    if (image) {
+      img.src = image.url;
+      img.alt = image.originalFileName || "Immich Image";
+      img.classList.add(this.isPortraitImage(image) ? "portrait" : "landscape");
+    }
+    return img;
+  },
+
+  buildClock: function () {
     const digitalWrapper = document.createElement("div");
     digitalWrapper.className = "immich-digital";
 
-    /************************************
-     * Create wrappers for DIGITAL clock
-     */
     const dateWrapper = document.createElement("div");
     const timeWrapper = document.createElement("div");
     const hoursWrapper = document.createElement("span");
     const minutesWrapper = document.createElement("span");
     const secondsWrapper = document.createElement("sup");
 
-    // Style Wrappers
     dateWrapper.className = "date bright large";
     timeWrapper.className = "time bright large light";
     hoursWrapper.className = "clock-hour-digital";
     minutesWrapper.className = "clock-minute-digital";
     secondsWrapper.className = "clock-second-digital dimmed";
 
-    // Set content of wrappers.    
     const now = moment();
-  
-    dateWrapper.innerHTML = now.format('dddd, LL');
+    dateWrapper.innerHTML = now.format("dddd, LL");
     digitalWrapper.appendChild(dateWrapper);
 
-    let hourSymbol = "HH";    
-    hoursWrapper.innerHTML = now.format(hourSymbol);
+    hoursWrapper.innerHTML = now.format("HH");
     minutesWrapper.innerHTML = now.format("mm");
 
     timeWrapper.appendChild(hoursWrapper);
-    timeWrapper.innerHTML += ":";  
+    timeWrapper.innerHTML += ":";
     timeWrapper.appendChild(minutesWrapper);
-    secondsWrapper.innerHTML = now.format("ss");    
-    timeWrapper.appendChild(secondsWrapper);    
+    secondsWrapper.innerHTML = now.format("ss");
+    timeWrapper.appendChild(secondsWrapper);
     digitalWrapper.appendChild(timeWrapper);
 
-    wrapper.appendChild(digitalWrapper);
+    return digitalWrapper;
+  },
 
-    // Return the wrapper to the dom.
-    return wrapper;
+  renderInfo: function (info, image) {
+    if (!info) return;
+    if (!this.config.showImageInfo) {
+      info.style.display = "none";
+      return;
+    }
+
+    const parts = [];
+    const exif = image.exifInfo || {};
+
+    if (this.config.showFileName && image.originalFileName) {
+      parts.push(image.originalFileName);
+    }
+    if (this.config.showCamera && (exif.make || exif.model)) {
+      const camera = `${exif.make || ""} ${exif.model || ""}`.trim();
+      if (camera) parts.push(camera);
+    }
+    if (this.config.showDate && exif.dateTimeOriginal) {
+      const date = new Date(exif.dateTimeOriginal);
+      const day = date.getDate();
+      const month = date.toLocaleString("default", { month: "short" });
+      const year = date.getFullYear();
+      parts.push(`${day} ${month} ${year}`);
+    }
+    if (this.config.showLocation && image.location) {
+      parts.push(image.location);
+    }
+    if (this.config.showImageRating && exif.rating && exif.rating > 0) {
+      parts.push("⭐".repeat(exif.rating));
+    }
+
+    if (parts.length > 0) {
+      info.innerHTML = parts.join(" • ");
+      info.style.display = "";
+    } else {
+      info.innerHTML = "";
+      info.style.display = "none";
+    }
   },
 
   getScripts() {
@@ -241,73 +258,74 @@ Module.register("MMM-ImmichSlideShow", {
     }, this.config.updateInterval);
   },
 
-//   nextImage: function () {
-//     if (this.allImages.length === 0) return;
-
-//     const oldIndex = this.currentImageIndex;
-//     this.currentImageIndex = (this.currentImageIndex + 1) % this.allImages.length;
-
-//     // Preload the next image
-//     const nextImageIndex = (this.currentImageIndex + 1) % this.allImages.length;
-//     if (this.allImages[nextImageIndex]) {
-//       const img = new Image();
-//       img.src = this.allImages[nextImageIndex].url;
-//     }
-
-//     this.updateDom(this.config.transitionSpeed);
-//   },
-
+  // Preload an image into the browser cache without touching the DOM.
+  preload: function (index) {
+    const image = this.allImages[index];
+    if (!image) return;
+    const loader = new Image();
+    loader.src = image.url;
+  },
 
   nextImage: function () {
-    if (this.allImages.length === 0 || this.preloadingNext) return;
+    if (this.allImages.length < 2 || this.swapInProgress) return;
 
-    this.preloadingNext = true;
+    this.swapInProgress = true;
     const nextIndex = (this.currentImageIndex + 1) % this.allImages.length;
     const nextImage = this.allImages[nextIndex];
 
-    // Preload the image
-    const imgLoader = new Image();
-    imgLoader.onload = () => {
+    // Ensure the image is decoded before swapping so the crossfade is gapless.
+    // It has usually been preloaded already, so onload fires from cache.
+    const loader = new Image();
+    loader.onload = () => {
+      this.swapTo(nextIndex);
+      // Warm the following image during this display interval
+      this.preload((nextIndex + 1) % this.allImages.length);
+      this.swapInProgress = false;
+    };
+    loader.onerror = () => {
+      Log.error("MMM-ImmichSlideShow: failed to load " + nextImage.url);
+      // Skip the broken image so we don't get stuck on it
       this.currentImageIndex = nextIndex;
-      this.transitionToNextImage(nextImage);
-      this.preloadingNext = false;
+      this.swapInProgress = false;
     };
-    imgLoader.onerror = () => {
-      Log.error("Failed to preload image: " + nextImage.url);
-      this.currentImageIndex = nextIndex; // Skip it or try anyway
-      this.preloadingNext = false;
-    };
-    imgLoader.src = nextImage.url;
+    loader.src = nextImage.url;
   },
 
-  transitionToNextImage: function (image) {
+  swapTo: function (index) {
+    const image = this.allImages[index];
     const inactiveLayerId = this.activeLayer === 1 ? 2 : 1;
-    const activeLayer = document.getElementById(`immich-layer-${this.activeLayer}`);
-    const inactiveLayer = document.getElementById(`immich-layer-${inactiveLayerId}`);
+    const activeLayer = document.getElementById("immich-layer-" + this.activeLayer);
+    const inactiveLayer = document.getElementById("immich-layer-" + inactiveLayerId);
 
-    if (activeLayer && inactiveLayer) {
-      // Update content of background layer
-      this.updateLayerContent(inactiveLayer, image);
-
-      // Swap classes
-      activeLayer.classList.remove("active");
-      activeLayer.classList.add("background");
-
-      inactiveLayer.classList.remove("background");
-      inactiveLayer.classList.add("active");
-
-      this.activeLayer = inactiveLayerId;
-    } else {
-      // Fallback if DOM is not ready
-      this.updateDom(this.config.transitionSpeed);
+    if (!activeLayer || !inactiveLayer) {
+      // DOM not built yet (e.g. still on loading screen) - fall back once
+      this.currentImageIndex = index;
+      this.updateDom();
+      return;
     }
+
+    // Prepare the incoming (currently hidden) layer. Its src is already cached.
+    inactiveLayer.src = image.url;
+    inactiveLayer.alt = image.originalFileName || "Immich Image";
+    inactiveLayer.className = "immich-image-layer " + (this.isPortraitImage(image) ? "portrait" : "landscape");
+
+    // Update the caption for the incoming image
+    const info = document.getElementById(this.identifier + "-info");
+    this.renderInfo(info, image);
+
+    // Crossfade: reveal the incoming layer, hide the outgoing one
+    inactiveLayer.classList.add("active");
+    activeLayer.classList.remove("active");
+
+    this.activeLayer = inactiveLayerId;
+    this.currentImageIndex = index;
   },
 
   fetchAlbumData: function () {
     this.sendSocketNotification("FETCH_ALBUMS", {
       immichUrl: this.config.immichUrl,
       apiKey: this.config.apiKey,
-      albumNames: this.config.albums
+      albumNames: this.config.albums,
     });
   },
 
@@ -317,7 +335,8 @@ Module.register("MMM-ImmichSlideShow", {
       this.allImages = payload.images;
       this.loaded = true;
       this.error = null;
-      this.updateDom(this.config.transitionSpeed);
+      // Rebuild the DOM only here (initial load / hourly refresh), not per image.
+      this.updateDom();
     } else if (notification === "FETCH_ERROR") {
       this.error = payload.error;
       this.loaded = true;
@@ -344,5 +363,5 @@ Module.register("MMM-ImmichSlideShow", {
     }
 
     return false;
-  }
+  },
 });
