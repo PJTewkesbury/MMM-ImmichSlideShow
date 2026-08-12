@@ -131,9 +131,11 @@ Module.register("MMM-ImmichSlideShow", {
 
     // Two persistent stacked <img> layers for crossfading. We only ever mutate
     // these two elements; the DOM is never rebuilt for an image change.
+    // Layer 2 is primed with the NEXT image so the first swap is a class toggle.
+    const nextIndex = (this.currentImageIndex + 1) % this.allImages.length;
     const layer1 = this.buildLayer(1, this.allImages[this.currentImageIndex]);
     layer1.classList.add("active");
-    const layer2 = this.buildLayer(2, null);
+    const layer2 = this.buildLayer(2, this.allImages[nextIndex]);
     this.activeLayer = 1;
 
     container.appendChild(layer1);
@@ -151,9 +153,6 @@ Module.register("MMM-ImmichSlideShow", {
     // Digital clock overlay
     wrapper.appendChild(this.buildClock());
 
-    // Warm the cache for the next image so the first transition is instant
-    this.preload((this.currentImageIndex + 1) % this.allImages.length);
-
     return wrapper;
   },
 
@@ -167,6 +166,7 @@ Module.register("MMM-ImmichSlideShow", {
       img.src = image.url;
       img.alt = image.originalFileName || "Immich Image";
       img.classList.add(this.isPortraitImage(image) ? "portrait" : "landscape");
+      img.dataset.loadedUrl = image.url;
     }
     return img;
   },
@@ -232,7 +232,7 @@ Module.register("MMM-ImmichSlideShow", {
       parts.push(image.location);
     }
     if (this.config.showImageRating && exif.rating && exif.rating > 0) {
-      parts.push("⭐".repeat(exif.rating));
+      parts.push('<i class="fa fa-star"></i>'.repeat(exif.rating));
     }
 
     if (parts.length > 0) {
@@ -258,40 +258,39 @@ Module.register("MMM-ImmichSlideShow", {
     }, this.config.updateInterval);
   },
 
-  // Preload an image into the browser cache without touching the DOM.
-  preload: function (index) {
+  // Load image `index` directly into the inactive DOM layer so it decodes now
+  // and the next crossfade is a pure class toggle.
+  primeInactiveLayer: function (index) {
     const image = this.allImages[index];
     if (!image) return;
-    const loader = new Image();
-    loader.src = image.url;
+    const inactiveLayerId = this.activeLayer === 1 ? 2 : 1;
+    const inactiveLayer = document.getElementById("immich-layer-" + inactiveLayerId);
+    if (!inactiveLayer) return;
+    if (inactiveLayer.dataset.loadedUrl === image.url) return;
+    inactiveLayer.src = image.url;
+    inactiveLayer.alt = image.originalFileName || "Immich Image";
+    inactiveLayer.className = "immich-image-layer " + (this.isPortraitImage(image) ? "portrait" : "landscape");
+    inactiveLayer.dataset.loadedUrl = image.url;
   },
 
-  nextImage: function () {
+  nextImage: async function () {
     if (this.allImages.length < 2 || this.swapInProgress) return;
 
     this.swapInProgress = true;
     const nextIndex = (this.currentImageIndex + 1) % this.allImages.length;
-    const nextImage = this.allImages[nextIndex];
 
-    // Ensure the image is decoded before swapping so the crossfade is gapless.
-    // It has usually been preloaded already, so onload fires from cache.
-    const loader = new Image();
-    loader.onload = () => {
-      this.swapTo(nextIndex);
-      // Warm the following image during this display interval
-      this.preload((nextIndex + 1) % this.allImages.length);
-      this.swapInProgress = false;
-    };
-    loader.onerror = () => {
-      Log.error("MMM-ImmichSlideShow: failed to load " + nextImage.url);
-      // Skip the broken image so we don't get stuck on it
-      this.currentImageIndex = nextIndex;
-      this.swapInProgress = false;
-    };
-    loader.src = nextImage.url;
+    // The inactive layer already holds the next image (primed at previous swap
+    // or in getDom). Swap immediately — the crossfade is instant.
+    await this.swapTo(nextIndex);
+
+    // Prime the *now* inactive layer with the following image so it decodes
+    // during this display interval.
+    setTimeout(() => this.primeInactiveLayer((nextIndex + 1) % this.allImages.length), this.config.transitionSpeed + 100);
+
+    this.swapInProgress = false;
   },
 
-  swapTo: function (index) {
+  swapTo: async function (index) {
     const image = this.allImages[index];
     const inactiveLayerId = this.activeLayer === 1 ? 2 : 1;
     const activeLayer = document.getElementById("immich-layer-" + this.activeLayer);
@@ -304,16 +303,48 @@ Module.register("MMM-ImmichSlideShow", {
       return;
     }
 
-    // Prepare the incoming (currently hidden) layer. Its src is already cached.
-    inactiveLayer.src = image.url;
-    inactiveLayer.alt = image.originalFileName || "Immich Image";
-    inactiveLayer.className = "immich-image-layer " + (this.isPortraitImage(image) ? "portrait" : "landscape");
+    // Safety net: if the inactive layer wasn't primed with this image (e.g.
+    // first swap after an image-list refresh), set it now.
+    if (inactiveLayer.dataset.loadedUrl !== image.url) {
+      inactiveLayer.src = image.url;
+      inactiveLayer.alt = image.originalFileName || "Immich Image";
+      inactiveLayer.className = "immich-image-layer " + (this.isPortraitImage(image) ? "portrait" : "landscape");
+      inactiveLayer.dataset.loadedUrl = image.url;
+    }
 
+    // Wait for the incoming image to be fully decoded before crossfading, so
+    // its layer is never revealed while still blank/half-loaded.
+    try { await inactiveLayer.decode(); } catch (e) { Log.error("MMM-ImmichSlideShow: failed to decode " + image.url); this.currentImageIndex = index; return; } if (!inactiveLayer.naturalWidth) { Log.error("MMM-ImmichSlideShow: empty image " + image.url); inactiveLayer.dataset.loadedUrl = ""; this.currentImageIndex = index; return; }
+
+    const MAX_TEX = 2000;
+    if (inactiveLayer.naturalWidth > MAX_TEX || inactiveLayer.naturalHeight > MAX_TEX) {
+      try {
+        const resp = await fetch(image.url, {credentials: "same-origin"});
+        const blob0 = await resp.blob();
+        const longEdge = Math.max(inactiveLayer.naturalWidth, inactiveLayer.naturalHeight);
+        const scale = MAX_TEX / longEdge;
+        const opts = inactiveLayer.naturalWidth >= inactiveLayer.naturalHeight
+          ? {resizeWidth: Math.round(inactiveLayer.naturalWidth * scale), resizeQuality: "high"}
+          : {resizeHeight: Math.round(inactiveLayer.naturalHeight * scale), resizeQuality: "high"};
+        const bmp = await createImageBitmap(blob0, opts);
+        const cv = document.createElement("canvas");
+        cv.width = bmp.width; cv.height = bmp.height;
+        cv.getContext("2d").drawImage(bmp, 0, 0);
+        bmp.close && bmp.close();
+        const blob = await new Promise(r => cv.toBlob(r, "image/jpeg", 0.9));
+        if (inactiveLayer.dataset.blobUrl) URL.revokeObjectURL(inactiveLayer.dataset.blobUrl);
+        const blobUrl = URL.createObjectURL(blob);
+        inactiveLayer.dataset.blobUrl = blobUrl;
+        inactiveLayer.src = blobUrl;
+        await inactiveLayer.decode();
+      } catch (e) { Log.error("MMM-ImmichSlideShow: downscale failed for " + image.url + " : " + e); this.currentImageIndex = index; return; }
+    }
     // Update the caption for the incoming image
     const info = document.getElementById(this.identifier + "-info");
     this.renderInfo(info, image);
 
     // Crossfade: reveal the incoming layer, hide the outgoing one
+    await new Promise(r => requestAnimationFrame(r));
     inactiveLayer.classList.add("active");
     activeLayer.classList.remove("active");
 
