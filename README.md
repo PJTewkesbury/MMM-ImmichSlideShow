@@ -7,10 +7,14 @@ overlaid digital clock and optional photo captions (date, location, camera).
 ## Features
 
 - Display photos from one or more Immich albums.
-- **Gapless crossfade** between images: two stacked image layers are pre-rendered and
-  swapped by fading opacity, so the screen is never blank between photos.
-- **Next image is preloaded** during the current display interval, so transitions are
-  instant regardless of image size or network latency.
+- **Gapless crossfade** between images: two stacked image layers are pre-rendered.
+  The next image is loaded directly into the inactive layer and awaited via
+  `HTMLImageElement.decode()` so it is fully decoded before the crossfade — the
+  incoming layer is nevealed while blank or half-loaded.
+- **Bounded GPU memory on constrained devices.** Images whose long edge exceeds
+  2000px are downscaled in-browser (`createImageBitmap` + `<canvas>`) before being
+  swapped in. Keeps texture memory under control on a Raspberry Pi without
+  changing what Immich returns.
 - Optional captions: date taken, location, camera make/model, filename, star rating.
 - Overlaid digital clock (date + HH:MM:SS).
 - Portrait photos are letterboxed; landscape photos fill the screen.
@@ -25,6 +29,9 @@ git clone https://github.com/PJTewkesbury/MMM-ImmichSlideShow
 cd MMM-ImmichSlideShow
 npm install
 ```
+
+Font Awesome is loaded by MagicMirror itself; the star-rating overlay uses the
+`fa fa-star` glyph, so nothing extra is required.
 
 ## Configuration
 
@@ -65,7 +72,7 @@ Add the module to your `config/config.js`:
 | `showLocation` | `boolean` | `true` | Show location (city, state, country from EXIF). |
 | `showCamera` | `boolean` | `false` | Show camera make/model (from EXIF). |
 | `showFileName` | `boolean` | `false` | Show the original filename. |
-| `showImageRating` | `boolean` | `true` | Show the Immich star rating (⭐) if set. |
+| `showImageRating` | `boolean` | `true` | Show the Immich star rating (Font Awesome star icons) if set. |
 
 > **Note:** The `transition`, `imageWidth`, `imageHeight`, `maxWidth`, and `maxHeight`
 > options from earlier versions are no longer used — photos are sized full-screen via
@@ -99,8 +106,17 @@ and `sharedLink.read` is enough thereafter.
    so the search API is used instead.*
 4. Enriches each photo with EXIF (`GET /api/assets/{id}`) for the date/location/camera
    captions.
-5. In the browser, two stacked `<img>` layers crossfade: the next image is preloaded,
-   then revealed by toggling opacity — no DOM rebuild and no black frame between photos.
+5. In the browser, two stacked `<img>` layers crossfade:
+   - The next image is loaded directly into the currently hidden layer (its `src` is
+     set as soon as the previous swap completes, so decoding happens *during* the
+     display interval, not at swap time).
+   - Before revealing it, the module awaits `img.decode()`. Broken or empty images
+     are logged and skipped so the slideshow never stalls on a bad asset.
+   - If the natural width or height exceeds **2000 px**, the image is refetched as a
+     blob, resized with `createImageBitmap` + a `<canvas>`, re-encoded as JPEG, and
+     swapped in as an object URL. This caps GPU texture memory on low-power devices
+     (Pi 2/3/4) while leaving smaller images untouched.
+   - The reveal itself is a single class toggle — no DOM rebuild, no black frame.
 
 ## Troubleshooting
 
@@ -116,6 +132,16 @@ and `sharedLink.read` is enough thereafter.
 - The image `<img>` uses a shared-link key. Ensure a share link exists for the album
   (or that the key has `sharedLink.create`). Test a thumbnail URL directly:
   `IMMICH_URL/api/assets/ASSET_ID/thumbnail?key=SHARED_KEY&size=preview`.
+- Check the browser dev console for `failed to decode` or `empty image` messages —
+  the module logs these when it skips a broken asset.
+
+### Slideshow feels sluggish / display flickers
+- The in-browser downscale to a 2000 px long edge kicks in for very large images.
+  If you're on a fast desktop and want the original resolution regardless, edit
+  `MMM-ImmichSlideShow.js` and raise (or remove) the `MAX_TEX` constant in
+  `swapTo`.
+- On a Raspberry Pi keep `transitionSpeed` around 500-1000 ms; extremely long
+  crossfades leave both textures resident and can push GPU memory over budget.
 
 ### Verifying / logs
 - Verify `immichUrl` is reachable from the machine running MagicMirror.
