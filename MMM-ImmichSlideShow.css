@@ -36,12 +36,9 @@
   opacity: 1;
 }
 
-/* Landscape: fill the screen (crop overflow) */
-.immich-image-layer.landscape {
-  object-fit: cover;
-}
-
-/* Portrait: show the whole image, letterboxed */
+/* Show the whole image regardless of orientation (letterboxed when the
+ * aspect ratio does not match the viewport). */
+.immich-image-layer.landscape,
 .immich-image-layer.portrait {
   object-fit: contain;
 }
