@@ -17,6 +17,11 @@ Module.register("MMM-ImmichSlideShow", {
     maxWidth: "1200px",
     maxHeight: "800px",
     refreshInterval: 60 * 60 * 1000, // 1 hour
+    // --- Diagnostics (blank-image investigation) ---
+    diagEnabled: true,           // master switch for blank detection + UI
+    diagBlankSample: true,       // sample pixels after each swap to detect "painted blank"
+    diagBlankSpanThreshold: 2,   // if max-min luminance across the 16x16 sample is below this, mark blank
+    diagMaxFailures: 25,         // ring-buffer size for the failure log shown in the overlay
   },
 
   updateClockDom: function () {
@@ -48,6 +53,17 @@ Module.register("MMM-ImmichSlideShow", {
     this.loaded = false;
     this.error = null;
     this.swapInProgress = false;
+
+    // --- Diagnostics state ---
+    // Survives DOM rebuilds (which only happen on initial load / hourly refresh).
+    this.diag = {
+      swapAttempts: 0,
+      successfulPaints: 0,
+      failures: [],              // newest-first ring buffer
+      failuresByReason: {},      // reason -> count
+      overlayVisible: false,
+      lastBlank: null,
+    };
 
     this.fetchAlbumData();
     this.scheduleUpdate();
@@ -148,6 +164,19 @@ Module.register("MMM-ImmichSlideShow", {
     container.appendChild(info);
     this.renderInfo(info, this.allImages[this.currentImageIndex]);
 
+    // --- Diagnostic UI ---
+    if (this.config.diagEnabled) {
+      container.appendChild(this.buildDiagBadge());
+      container.appendChild(this.buildDiagOverlay());
+      // Tap/click anywhere in the image area toggles the diagnostic overlay.
+      container.addEventListener("click", (ev) => {
+        // Ignore clicks on the overlay itself so you can read + scroll it.
+        const overlay = document.getElementById(this.identifier + "-diag-overlay");
+        if (overlay && overlay.contains(ev.target) && overlay.style.display !== "none") return;
+        this.toggleDiagOverlay();
+      });
+    }
+
     wrapper.appendChild(container);
 
     // Digital clock overlay
@@ -162,6 +191,19 @@ Module.register("MMM-ImmichSlideShow", {
     img.className = "immich-image-layer";
     // Set the crossfade duration from config (0/near-0 = hard cut, still gapless)
     img.style.transitionDuration = this.config.transitionSpeed + "ms";
+    // NOTE: we deliberately do NOT set img.crossOrigin here. On WPEWebKit on
+    // this Pi, flipping <img> into CORS mode caused a storm of img-onerror /
+    // decode-rejected failures (apparent cache-partition confusion between
+    // credentialled and anonymous responses), even though Immich serves the
+    // right CORS headers to curl. The pixel-sample diagnostic instead uses
+    // a separate fetch() so it never touches the live layer.
+    img.addEventListener("error", (ev) => {
+      // image refers to whatever was requested when the listener was set,
+      // but by swap time the layer may hold a different URL. Report both.
+      const currentUrl = img.src;
+      this.recordFailure("img-onerror", image, { attemptedUrl: currentUrl });
+      img.dataset.blankStatus = "failed";
+    });
     if (image) {
       img.src = image.url;
       img.alt = image.originalFileName || "Immich Image";
@@ -271,6 +313,7 @@ Module.register("MMM-ImmichSlideShow", {
     inactiveLayer.alt = image.originalFileName || "Immich Image";
     inactiveLayer.className = "immich-image-layer " + (this.isPortraitImage(image) ? "portrait" : "landscape");
     inactiveLayer.dataset.loadedUrl = image.url;
+    delete inactiveLayer.dataset.blankStatus;
   },
 
   nextImage: async function () {
@@ -303,6 +346,8 @@ Module.register("MMM-ImmichSlideShow", {
       return;
     }
 
+    this.diag.swapAttempts++;
+
     // Safety net: if the inactive layer wasn't primed with this image (e.g.
     // first swap after an image-list refresh), set it now.
     if (inactiveLayer.dataset.loadedUrl !== image.url) {
@@ -310,22 +355,35 @@ Module.register("MMM-ImmichSlideShow", {
       inactiveLayer.alt = image.originalFileName || "Immich Image";
       inactiveLayer.className = "immich-image-layer " + (this.isPortraitImage(image) ? "portrait" : "landscape");
       inactiveLayer.dataset.loadedUrl = image.url;
+      delete inactiveLayer.dataset.blankStatus;
     }
 
     // Wait for the incoming image to be fully decoded before crossfading, so
     // its layer is never revealed while still blank/half-loaded.
-    try { await inactiveLayer.decode(); } catch (e) { Log.error("MMM-ImmichSlideShow: failed to decode " + image.url); this.currentImageIndex = index; return; } if (!inactiveLayer.naturalWidth) { Log.error("MMM-ImmichSlideShow: empty image " + image.url); inactiveLayer.dataset.loadedUrl = ""; this.currentImageIndex = index; return; }
+    try {
+      await inactiveLayer.decode();
+    } catch (e) {
+      this.recordFailure("decode-rejected", image, { err: String(e && e.message || e) });
+      this.currentImageIndex = index;
+      return;
+    }
+    if (!inactiveLayer.naturalWidth) {
+      this.recordFailure("zero-natural", image, { w: inactiveLayer.naturalWidth, h: inactiveLayer.naturalHeight });
+      inactiveLayer.dataset.loadedUrl = "";
+      this.currentImageIndex = index;
+      return;
+    }
 
     const MAX_TEX = 2000;
     if (inactiveLayer.naturalWidth > MAX_TEX || inactiveLayer.naturalHeight > MAX_TEX) {
       try {
-        const resp = await fetch(image.url, {credentials: "same-origin"});
+        const resp = await fetch(this.proxyUrl(image.url), { cache: "force-cache" });
         const blob0 = await resp.blob();
         const longEdge = Math.max(inactiveLayer.naturalWidth, inactiveLayer.naturalHeight);
         const scale = MAX_TEX / longEdge;
         const opts = inactiveLayer.naturalWidth >= inactiveLayer.naturalHeight
-          ? {resizeWidth: Math.round(inactiveLayer.naturalWidth * scale), resizeQuality: "high"}
-          : {resizeHeight: Math.round(inactiveLayer.naturalHeight * scale), resizeQuality: "high"};
+          ? { resizeWidth: Math.round(inactiveLayer.naturalWidth * scale), resizeQuality: "high" }
+          : { resizeHeight: Math.round(inactiveLayer.naturalHeight * scale), resizeQuality: "high" };
         const bmp = await createImageBitmap(blob0, opts);
         const cv = document.createElement("canvas");
         cv.width = bmp.width; cv.height = bmp.height;
@@ -337,8 +395,13 @@ Module.register("MMM-ImmichSlideShow", {
         inactiveLayer.dataset.blobUrl = blobUrl;
         inactiveLayer.src = blobUrl;
         await inactiveLayer.decode();
-      } catch (e) { Log.error("MMM-ImmichSlideShow: downscale failed for " + image.url + " : " + e); this.currentImageIndex = index; return; }
+      } catch (e) {
+        this.recordFailure("downscale-failed", image, { err: String(e && e.message || e) });
+        this.currentImageIndex = index;
+        return;
+      }
     }
+
     // Update the caption for the incoming image
     const info = document.getElementById(this.identifier + "-info");
     this.renderInfo(info, image);
@@ -350,7 +413,206 @@ Module.register("MMM-ImmichSlideShow", {
 
     this.activeLayer = inactiveLayerId;
     this.currentImageIndex = index;
+
+    // Diagnostic: after the crossfade finishes, sample the now-active layer to
+    // confirm it is actually painting pixels. This catches the failure mode
+    // where decode() resolved + naturalWidth is non-zero but the GPU paints
+    // nothing (texture lost under memory pressure, downscale produced a blank
+    // blob, etc) - ie. the "blank image, overlays still visible" symptom.
+    if (this.config.diagEnabled && this.config.diagBlankSample) {
+      const delay = Math.max(this.config.transitionSpeed, 50) + 300;
+      setTimeout(() => this.blankSampleCheck(image, inactiveLayer), delay);
+    }
   },
+
+  // Build a URL to the node_helper image proxy. Used for diagnostic fetches
+  // because WPE blocks cross-origin fetch() to Immich.
+  proxyUrl: function (url) {
+    return "/" + this.name + "/img?u=" + encodeURIComponent(url);
+  },
+
+  // --- Diagnostics -----------------------------------------------------------
+
+  recordFailure: function (reason, image, extra) {
+    if (!this.diag) return;
+    const entry = {
+      ts: new Date().toISOString(),
+      reason: reason,
+      index: this.currentImageIndex,
+      url: image && image.url,
+      fileName: image && image.originalFileName,
+      extra: extra || null,
+    };
+    this.diag.failures.unshift(entry);
+    const cap = this.config.diagMaxFailures || 25;
+    if (this.diag.failures.length > cap) this.diag.failures.length = cap;
+    this.diag.failuresByReason[reason] = (this.diag.failuresByReason[reason] || 0) + 1;
+    this.diag.lastBlank = entry;
+    try {
+      Log.warn("MMM-ImmichSlideShow BLANK[" + reason + "] " + (entry.fileName || entry.url || "?") + (extra ? " " + JSON.stringify(extra) : ""));
+    } catch (e) { /* noop */ }
+    // Also relay to the node helper so the failure is visible in journalctl.
+    try { this.sendSocketNotification("DIAG_FAILURE", entry); } catch (e) { /* noop */ }
+    this.updateDiagUi();
+  },
+
+  blankSampleCheck: async function (image, layer) {
+    // Sample 16x16 pixels of the shown image to detect "painted blank"
+    // frames. We fetch the URL separately rather than using the live <img>,
+    // so the canvas is populated from a blob (same-origin) and we do not
+    // have to set crossOrigin on the live layer. WPE caches HTTP responses,
+    // so this re-fetch usually hits the local cache.
+    try {
+      if (!layer || !image) return;
+      if (!layer.classList.contains("active")) return; // swapped away
+      if (!layer.naturalWidth || !layer.naturalHeight) {
+        this.recordFailure("post-swap-empty", image, { w: layer.naturalWidth, h: layer.naturalHeight });
+        return;
+      }
+      let bmp;
+      try {
+        const resp = await fetch(this.proxyUrl(image.url), { cache: "force-cache" });
+        if (!resp.ok) {
+          this.recordFailure("sample-fetch-http", image, { status: resp.status });
+          return;
+        }
+        const blob = await resp.blob();
+        bmp = await createImageBitmap(blob, { resizeWidth: 16, resizeHeight: 16, resizeQuality: "low" }); /* 2026-12-04: avoid allocating a full-size bitmap just to sample 16x16 pixels */
+      } catch (e) {
+        // Not a slideshow failure - the live layer may still be painting ok.
+        // Record anyway so we can see fetch issues in the overlay.
+        this.recordFailure("sample-fetch-failed", image, { err: String(e && e.message || e) });
+        return;
+      }
+      const S = 16;
+      const cv = document.createElement("canvas");
+      cv.width = S; cv.height = S;
+      const ctx = cv.getContext("2d");
+      ctx.drawImage(bmp, 0, 0, S, S);
+      if (bmp.close) bmp.close();
+      let data;
+      try { data = ctx.getImageData(0, 0, S, S).data; }
+      catch (e) { return; } // tainted canvas (should not happen with blob)
+      let minY = 255, maxY = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const y = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      const span = maxY - minY;
+      const threshold = this.config.diagBlankSpanThreshold || 2;
+      if (span < threshold) {
+        this.recordFailure("blank-pixels", image, {
+          minY: Math.round(minY),
+          maxY: Math.round(maxY),
+          span: Math.round(span),
+          natW: layer.naturalWidth,
+          natH: layer.naturalHeight,
+        });
+        layer.dataset.blankStatus = "failed";
+      } else {
+        this.diag.successfulPaints++;
+        layer.dataset.blankStatus = "ok";
+      }
+    } catch (e) {
+      // Never let diagnostics break the slideshow.
+      try { Log.warn("MMM-ImmichSlideShow blankSampleCheck threw: " + e); } catch (ee) {}
+    }
+  },
+
+  buildDiagBadge: function () {
+    const b = document.createElement("div");
+    b.id = this.identifier + "-diag-badge";
+    b.className = "immich-diag-badge";
+    b.style.display = "none";
+    b.title = "Tap for blank-image diagnostics";
+    b.innerHTML = "⚠ 0";
+    return b;
+  },
+
+  buildDiagOverlay: function () {
+    const o = document.createElement("div");
+    o.id = this.identifier + "-diag-overlay";
+    o.className = "immich-diag-overlay";
+    o.style.display = "none";
+    return o;
+  },
+
+  updateDiagUi: function () {
+    const b = document.getElementById(this.identifier + "-diag-badge");
+    if (b) {
+      const n = this.diag.failures.length;
+      if (n > 0) {
+        b.style.display = "";
+        b.innerHTML = "⚠ " + n;
+      } else {
+        b.style.display = "none";
+      }
+    }
+    if (this.diag.overlayVisible) {
+      this.renderDiagOverlay();
+    }
+  },
+
+  renderDiagOverlay: function () {
+    const o = document.getElementById(this.identifier + "-diag-overlay");
+    if (!o) return;
+    const img = this.allImages[this.currentImageIndex] || {};
+    const act = document.getElementById("immich-layer-" + this.activeLayer);
+    const lines = [];
+    lines.push("<b>MMM-ImmichSlideShow &mdash; diagnostics</b>");
+    lines.push("Images loaded: " + this.allImages.length + ", current idx " + this.currentImageIndex);
+    lines.push("Swaps attempted: " + this.diag.swapAttempts + ", painted ok: " + this.diag.successfulPaints);
+    lines.push("Active layer: " + this.activeLayer + " (" + (act ? act.naturalWidth + "x" + act.naturalHeight : "?") + ", paint " + (act && act.dataset.blankStatus || "?") + ")");
+    lines.push("Current file: " + this.escapeHtml(img.originalFileName || "-"));
+    lines.push("Current URL : " + this.escapeHtml((img.url || "-").replace(/key=[^&]+/, "key=…")));
+    lines.push("Total blanks recorded: " + this.diag.failures.length);
+    for (const [k, v] of Object.entries(this.diag.failuresByReason)) {
+      lines.push("&nbsp;&nbsp;" + this.escapeHtml(k) + ": " + v);
+    }
+    lines.push("&nbsp;");
+    lines.push("<b>Recent blanks (newest first):</b>");
+    if (this.diag.failures.length === 0) {
+      lines.push("&nbsp;&nbsp;(none)");
+    } else {
+      for (const f of this.diag.failures.slice(0, 15)) {
+        const when = (f.ts || "").slice(11, 19);
+        const what = this.escapeHtml(f.fileName || (f.url || "?").slice(-50));
+        let extra = "";
+        if (f.extra) {
+          try { extra = " " + this.escapeHtml(JSON.stringify(f.extra)); }
+          catch (e) { extra = ""; }
+        }
+        lines.push("&nbsp;&nbsp;" + when + " [" + this.escapeHtml(f.reason) + "] " + what + extra);
+      }
+    }
+    lines.push("&nbsp;");
+    lines.push("<i>Tap outside this panel to close</i>");
+    o.innerHTML = lines.map(l => "<div>" + l + "</div>").join("");
+  },
+
+  toggleDiagOverlay: function () {
+    this.diag.overlayVisible = !this.diag.overlayVisible;
+    const o = document.getElementById(this.identifier + "-diag-overlay");
+    if (!o) return;
+    if (this.diag.overlayVisible) {
+      o.style.display = "";
+      this.renderDiagOverlay();
+    } else {
+      o.style.display = "none";
+    }
+  },
+
+  escapeHtml: function (s) {
+    if (s == null) return "";
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  },
+
+  // --- End diagnostics -------------------------------------------------------
 
   fetchAlbumData: function () {
     this.sendSocketNotification("FETCH_ALBUMS", {

@@ -5,11 +5,58 @@ const http = require("http");
 module.exports = NodeHelper.create({
   start: function() {
     console.log("Starting node helper for: " + this.name);
+
+    // Same-origin image proxy, used by the slideshow's diagnostic fetch()
+    // paths. WPEWebKit on the Pi refuses cross-origin fetch() to Immich
+    // with "Load failed" regardless of credentials mode, even though the
+    // <img> tag and curl both work. Proxying via node means the browser
+    // only has to fetch() from http://127.0.0.1:8080 (same-origin).
+    const self = this;
+    this.expressApp.get("/" + this.name + "/img", function (req, res) {
+      try {
+        const target = req.query.u;
+        if (!target) { res.sendStatus(400); return; }
+        const u = new URL(target);
+        if (u.protocol !== "https:" && u.protocol !== "http:") { res.sendStatus(400); return; }
+        // Defence in depth: only allow proxying to public hosts.
+        const host = u.hostname;
+        if (/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|localhost$|::1$)/.test(host)) {
+          res.sendStatus(400); return;
+        }
+        const protocol = u.protocol === "https:" ? https : http;
+        const upstream = protocol.get({
+          hostname: u.hostname,
+          port: u.port || (u.protocol === "https:" ? 443 : 80),
+          path: u.pathname + u.search,
+          headers: { "Accept": "image/*" },
+        }, function (up) {
+          res.status(up.statusCode);
+          if (up.headers["content-type"]) res.setHeader("Content-Type", up.headers["content-type"]);
+          if (up.headers["content-length"]) res.setHeader("Content-Length", up.headers["content-length"]);
+          res.setHeader("Cache-Control", "public, max-age=3600");
+          up.pipe(res);
+        });
+        upstream.on("error", function (err) {
+          try { res.status(502).send(String(err.message || err)); } catch (e) { /* closed */ }
+        });
+      } catch (e) {
+        try { res.status(400).send(String(e.message || e)); } catch (ee) { /* closed */ }
+      }
+    });
+    console.log("MMM-ImmichSlideShow image proxy mounted at /" + this.name + "/img");
   },
 
   socketNotificationReceived: function(notification, payload) {
     if (notification === "FETCH_ALBUMS") {
       this.fetchAlbumsData(payload);
+    } else if (notification === "DIAG_FAILURE") {
+      try {
+        const p = payload || {};
+        const label = p.fileName || (p.url ? p.url.slice(-60) : "?");
+        let extra = "";
+        if (p.extra) { try { extra = " " + JSON.stringify(p.extra); } catch(e) {} }
+        console.warn("[MMM-ImmichSlideShow DIAG] " + p.ts + " [" + p.reason + "] " + label + extra);
+      } catch (e) { /* ignore */ }
     }
   },
 
